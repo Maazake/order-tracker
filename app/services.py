@@ -3,10 +3,12 @@ import logging
 from datetime import UTC, datetime
 
 import anthropic
+import sqlglot
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
+from sqlglot import exp
 
 from app.config import settings
 from app.exceptions import (
@@ -14,6 +16,7 @@ from app.exceptions import (
     LlmLimitExceededError,
     LlmUnavailableError,
     NotFoundError,
+    UnsafeSqlError,
 )
 from app.llm import estimate_cost_usd
 from app.models import EmployeeDB, LlmUsageDB, OrderDB, OrderStepDB
@@ -72,6 +75,38 @@ ASK_RULES = """Rules:
 
 LLM_UNAVAILABLE_ERROR = "LLM is temporarily unavailable, try again later"
 SUMMARY_DAILY_LIMIT = 20
+
+
+FORBIDDEN_SQL = (
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Merge,
+    exp.Drop,
+    exp.Create,
+    exp.Alter,
+    exp.TruncateTable,
+    exp.Copy,
+    exp.Grant,
+    exp.Command,
+)
+
+
+def check_select_only(sql: str) -> None:
+    try:
+        statements = sqlglot.parse(sql, dialect="postgres")
+    except sqlglot.errors.ParseError as exc:
+        raise UnsafeSqlError("Query could not be parsed") from exc
+
+    if len(statements) != 1:
+        raise UnsafeSqlError("Only one statement is allowed")
+
+    statement = statements[0]
+    if not isinstance(statement, exp.Select):
+        raise UnsafeSqlError("Only SELECT is allowed")
+
+    if statement.find(*FORBIDDEN_SQL) is not None:
+        raise UnsafeSqlError("Query must not change data")
 
 
 def summarize_order(order: OrderDB, client: anthropic.Anthropic) -> str:
