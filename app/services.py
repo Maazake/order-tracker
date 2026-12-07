@@ -5,8 +5,9 @@ from datetime import UTC, datetime
 import anthropic
 import sqlglot
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from sqlglot import exp
 
@@ -20,7 +21,7 @@ from app.exceptions import (
 )
 from app.llm import estimate_cost_usd
 from app.models import EmployeeDB, LlmUsageDB, OrderDB, OrderStepDB
-from app.schemas import Order, OrderDraft, ProcessStage, StepStatus
+from app.schemas import Order, OrderDraft, ProcessStage, SqlDraft, StepStatus
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,58 @@ def check_select_only(sql: str) -> None:
 
     if statement.find(*FORBIDDEN_SQL) is not None:
         raise UnsafeSqlError("Query must not change data")
+
+
+def generate_sql(question: str, client: anthropic.Anthropic) -> str | None:
+    content = f"<question>\n{question}\n</question>"
+
+    try:
+        response = client.messages.parse(
+            model=settings.anthropic_model,
+            max_tokens=1000,
+            system=ASK_SCHEMA + ASK_RULES,
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": content}],
+            output_format=SqlDraft,
+        )
+    except (anthropic.APIError, ValidationError) as exc:
+        logger.warning("llm_error error_name=%s", type(exc).__name__)
+        raise LlmUnavailableError(LLM_UNAVAILABLE_ERROR) from exc
+
+    cost = estimate_cost_usd(
+        response.model,
+        response.usage.input_tokens,
+        response.usage.output_tokens,
+    )
+
+    logger.info(
+        "llm_call model=%s input_tokens=%s output_tokens=%s cost_usd=%s stop_reason=%s",
+        response.model,
+        response.usage.input_tokens,
+        response.usage.output_tokens,
+        cost,
+        response.stop_reason,
+    )
+
+    if response.stop_reason != "end_turn":
+        raise LlmUnavailableError(LLM_UNAVAILABLE_ERROR)
+
+    if response.parsed_output is None:
+        raise LlmUnavailableError(LLM_UNAVAILABLE_ERROR)
+
+    return response.parsed_output.sql
+
+
+def run_readonly_query(sql: str, db: Session) -> list[dict]:
+    check_select_only(sql)
+
+    try:
+        result = db.execute(text(sql))
+    except DBAPIError as exc:
+        logger.warning("ask_query_failed error_name=%s", type(exc.orig).__name__)
+        raise UnsafeSqlError("The query could not be run") from exc
+
+    return [dict(row) for row in result.mappings()]
 
 
 def summarize_order(order: OrderDB, client: anthropic.Anthropic) -> str:
@@ -266,7 +319,7 @@ def build_order_facts(order: OrderDB, now: datetime | None = None) -> dict:
     }
 
 
-def consume_summary_quota(db: Session, user_id: int) -> None:
+def consume_llm_quota(db: Session, user_id: int) -> None:
     today = datetime.now(UTC).date()
     stmt = (
         insert(LlmUsageDB)

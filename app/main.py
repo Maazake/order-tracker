@@ -294,7 +294,7 @@ def get_order_summary(
         ],
     )
 
-    services.consume_summary_quota(db, user.id)
+    services.consume_llm_quota(db, user.id)
 
     summary = services.summarize_order(order, client)
     return OrderSummaryResponse(order_id=order_id, summary=summary)

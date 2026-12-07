@@ -123,3 +123,7 @@ class OrderDraft(BaseModel):
 
 class OrderFromTextRequest(BaseModel):
     text: str = Field(max_length=3000)
+
+
+class SqlDraft(BaseModel):
+    sql: str | None
