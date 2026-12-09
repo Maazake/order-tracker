@@ -33,7 +33,9 @@ The app runs on a free plan and goes to sleep when unused, so the first request 
 - **Listing orders** with pagination (`limit`, `offset`), filtering by step status and sorting by any column (ascending or descending). Steps and assigned employees are eager-loaded with `selectinload` to avoid N+1 queries.
 - **Roles.** `operator` and `admin`, see the permissions table below.
 - **Demo data.** The seed script loads 5 employees and 7 orders at different stages: fresh, in progress, in quality control, finished, and one overdue order stuck mid-production. Completed steps have realistic timestamps and technical notes.
-- **LLM order summary.** `GET /orders/{id}/summary` returns a short plain-English summary of an order for a production manager: progress, the step in progress and who is working on it, delays and step notes. Overdue orders and stalled work are mentioned first. Available to logged-in users, up to 20 summaries per user per day.
+- **LLM order summary.** `GET /orders/{id}/summary` returns a short plain-English summary of an order for a production manager: progress, the step in progress and who is working on it, delays and step notes. Overdue orders and stalled work are mentioned first. Available to logged-in users.
+- **Questions about orders in plain English.** `POST /ask` takes a question such as "How many orders are overdue?", the model writes a PostgreSQL query, and the app runs it through a read-only database role and returns the rows together with the SQL, so the user can see how the answer was computed. Questions that have nothing to do with the data get no query.
+- **Daily LLM limit.** Each logged-in user can make 20 LLM calls per day, shared between summaries and questions.
 - **Order draft from an email.** `POST /orders/from-text` turns the text of an email into a draft order using structured outputs. Nothing is saved: an admin reviews the draft and creates the order with `POST /orders`.
 
 ## Design decisions
@@ -52,6 +54,12 @@ The app runs on a free plan and goes to sleep when unused, so the first request 
 - **Tests never call the real model.** The Anthropic client is a FastAPI dependency, replaced in tests with a fake through `dependency_overrides`. The fake records its calls, so tests also check how many times the model was called, for example that a request for a non-existent order returns 404 without calling it. CI runs without an API key.
 - **Order data is wrapped in tags in the prompt.** Step notes are free text written by users, so the order is passed as JSON inside `<order>` tags and the system prompt tells the model to treat it as data. This reduces, but does not eliminate, the risk of prompt injection through notes.
 - **The model proposes, a human approves.** `POST /orders/from-text` only returns a draft and has no database access, so the model cannot write anything. Information missing from the email is returned as `null` instead of a default value, so a default can never pass as something the customer asked for. The email is untrusted input: it is wrapped in `<email>` tags and treated as data, and the admin review is the final safeguard against prompt injection.
+- **SQL written by the model has three independent guards.** `POST /ask` runs SQL that a model wrote from a user's question, so each layer assumes the one before it can fail:
+  1. **The prompt** describes the schema, defines terms like *overdue* and asks for a single `SELECT`. This is a request, not a guarantee: a model can make mistakes or be talked into something else.
+  2. **`sqlglot` parses the query** before it reaches the database and rejects anything that is not exactly one `SELECT` or that contains a write anywhere in its tree, e.g. `SELECT 1; DROP TABLE orders` or `WITH x AS (DELETE FROM orders RETURNING *) SELECT * FROM x`. Checking for words like `DELETE` in the text would miss the second one. A query the parser cannot read is rejected too.
+  3. **A separate PostgreSQL role** (`ask_reader`) has `SELECT` on `orders`, `order_steps` and `employees` only, no access to `users`, and a 3-second `statement_timeout` set on the role. Even a query that passes the first two layers cannot change data, read password hashes or tie up the database.
+  The role is created by a one-off script that asks for its password when run, not by an Alembic migration, so the password never lands in the repository. Its connection string is optional: without it the rest of the app runs normally and only `/ask` returns 503.
+- **A correct-looking query can still be wrong.** While testing `/ask`, the model wrote valid, safe SQL for "How many orders are overdue?" that returned 1 instead of 6: it turned "not finished" (defined as "not all steps are `done`") into its opposite. Rewriting the definition without the double negative ("at least one step has a status other than `done`") fixed it. The guards above keep the data safe, but only a reference query written by hand shows whether the answer is right.
 - **LLM failures do not look like bugs.** API errors and responses that did not finish normally (`stop_reason` other than `end_turn`, such as a cut-off text or a refusal) return 503 with a generic message; details go to the logs. A 5-second timeout and one retry keep the wait to about 10 seconds. Every model response is logged with its tokens and estimated cost, never with the order content.
 - **The daily LLM limit is one SQL statement.** The usage counter lives in the database, so it survives restarts and deployments. Checking and raising it is a single `INSERT ... ON CONFLICT DO UPDATE`, so parallel requests cannot pass the limit. It is raised before the model is called, which means a failed call uses up an attempt, but a blocked one never costs money. The limit is per account, so it does not stop someone registering many accounts; the spending limit in the Anthropic console is the final cap.
 
@@ -65,9 +73,10 @@ The app runs on a free plan and goes to sleep when unused, so the first request 
 | `GET` | `/users` | admin |
 | `GET` | `/orders` | logged in |
 | `GET` | `/orders/{id}` | logged in |
-| `GET` | `/orders/{id}/summary` | logged in (20 per day) |
+| `GET` | `/orders/{id}/summary` | logged in (shared limit of 20 LLM calls per day) |
 | `POST` | `/orders` | admin |
 | `POST` | `/orders/from-text` | admin |
+| `POST` | `/ask` | logged in (shared limit of 20 LLM calls per day) |
 | `DELETE` | `/orders/{id}` | admin |
 | `POST` | `/steps/{id}/start` | logged in |
 | `POST` | `/steps/{id}/complete` | logged in |
@@ -131,6 +140,20 @@ Open http://localhost:8000/docs, click **Authorize** and log in with one of the 
 | `ADMIN_USERNAME` from `.env` | admin | `ADMIN_PASSWORD` from `.env` |
 
 The `demo` account is public on purpose: it can browse orders and start or complete steps, but cannot create or delete anything.
+
+### Optional: `POST /ask`
+
+`/ask` needs the read-only database role. Create it once in your local database (the script asks for a new password and shows which database it will change):
+
+```bash
+uv run python -m scripts.create_readonly_role
+```
+
+Then add the connection string to `.env`:
+
+```
+READONLY_DATABASE_URL=postgresql+psycopg2://ask_reader:<password>@localhost:5432/order_tracker
+```
 
 ## Tests and code quality
 
@@ -213,11 +236,11 @@ app/
 alembic/        # database migrations
 tests/          # API tests; fakes.py holds the fake LLM client
 evals/          # LLM eval: test emails and the script that runs them
-scripts/        # one-off scripts, e.g. generating step notes into data/
+scripts/        # one-off scripts: the read-only role for /ask, generating step notes into data/
 Dockerfile      # API image: dependencies layer first, then code
 docker-compose.yml  # PostgreSQL + API
 ```
 
 ## Roadmap
 
-- [ ] LLM feature: answer natural-language questions about orders (read-only text-to-SQL)
+- [ ] Eval for `POST /ask`: questions with reference queries written by hand, comparing the rows each returns
