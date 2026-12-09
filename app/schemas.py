@@ -123,3 +123,17 @@ class OrderDraft(BaseModel):
 
 class OrderFromTextRequest(BaseModel):
     text: str = Field(max_length=3000)
+
+
+class SqlDraft(BaseModel):
+    sql: str | None
+
+
+class AskRequest(BaseModel):
+    question: str = Field(max_length=500, examples=["How many orders are overdue?"])
+
+
+class AskResponse(BaseModel):
+    question: str
+    sql: str | None
+    rows: list[dict]

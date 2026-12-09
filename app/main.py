@@ -8,16 +8,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app import services
-from app.database import get_db
+from app.database import get_db, get_readonly_db
 from app.exceptions import (
     ConflictError,
     LlmLimitExceededError,
     LlmUnavailableError,
     NotFoundError,
+    UnsafeSqlError,
 )
 from app.llm import LlmClient
 from app.models import EmployeeDB, OrderDB, OrderStepDB, UserDB
 from app.schemas import (
+    AskRequest,
+    AskResponse,
     Employee,
     EmployeeResponse,
     Order,
@@ -67,6 +70,14 @@ async def handle_conflict_error(request: Request, exc: ConflictError):
 @app.exception_handler(LlmUnavailableError)
 async def handle_llm_unavailable(request: Request, exc: LlmUnavailableError):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(UnsafeSqlError)
+async def handle_unsafe_sql(request: Request, exc: UnsafeSqlError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": "This question could not be answered safely"},
+    )
 
 
 @app.exception_handler(LlmLimitExceededError)
@@ -294,7 +305,7 @@ def get_order_summary(
         ],
     )
 
-    services.consume_summary_quota(db, user.id)
+    services.consume_llm_quota(db, user.id)
 
     summary = services.summarize_order(order, client)
     return OrderSummaryResponse(order_id=order_id, summary=summary)
@@ -307,3 +318,21 @@ def order_from_text(
     client: LlmClient,
 ):
     return services.extract_order_draft(body.text, client)
+
+
+@app.post("/ask", response_model=AskResponse, tags=["ask"])
+def ask(
+    body: AskRequest,
+    user: Annotated[UserDB, Depends(get_current_user)],
+    db: DbSession,
+    readonly_db: Annotated[Session, Depends(get_readonly_db)],
+    client: LlmClient,
+):
+    services.consume_llm_quota(db, user.id)
+
+    sql = services.generate_sql(body.question, client)
+    if sql is None:
+        return AskResponse(question=body.question, sql=None, rows=[])
+
+    rows = services.run_readonly_query(sql, readonly_db)
+    return AskResponse(question=body.question, sql=sql, rows=rows)

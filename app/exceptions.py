@@ -12,3 +12,7 @@ class LlmUnavailableError(Exception):
 
 class LlmLimitExceededError(Exception):
     pass
+
+
+class UnsafeSqlError(Exception):
+    pass

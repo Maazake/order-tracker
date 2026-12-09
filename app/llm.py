@@ -21,7 +21,7 @@ def get_llm_client() -> anthropic.Anthropic:
     if settings.anthropic_api_key is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="There is not Anthropic API Key",
+            detail="Summaries are not available right now",
         )
 
     if _client is None:
