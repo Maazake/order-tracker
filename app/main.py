@@ -323,9 +323,9 @@ def order_from_text(
 @app.post("/ask", response_model=AskResponse, tags=["ask"])
 def ask(
     body: AskRequest,
+    user: Annotated[UserDB, Depends(get_current_user)],
     db: DbSession,
     readonly_db: Annotated[Session, Depends(get_readonly_db)],
-    user: Annotated[UserDB, Depends(get_current_user)],
     client: LlmClient,
 ):
     services.consume_llm_quota(db, user.id)
